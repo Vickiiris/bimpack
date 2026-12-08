@@ -27,7 +27,7 @@
   <div class="actions">
     <button class="btn ghost" id="btnTree" title="显示 / 隐藏左侧层级树（快捷键 1）" hidden>层级树</button>
     <button class="btn ghost" id="btnProps" title="显示 / 隐藏右侧构件属性（快捷键 2）" hidden>属性</button>
-    <button class="btn ghost" id="btnOpen">打开文件</button>
+    <button class="btn ghost" id="btnOpen" title="再叠加一个模型（同时看多份，最多 4 个）">添加模型</button>
     <button class="btn ghost" id="btnProcess" hidden>压缩处理</button>
     <button class="btn primary" id="btnDownload" hidden>下载 GLB</button>
   </div>
@@ -63,9 +63,9 @@
       <div class="dz-inner">
         <div class="dz-icon">⬡</div>
         <h1>把 .glb 拖进来</h1>
-        <p class="dz-sub">或点击选择文件 —— 直接查看，也可以压缩后再看</p>
+        <p class="dz-sub">拖入即加载（会替换当前模型）；想同时看多份，点右上角「添加模型」，或一次拖入多个文件</p>
         <div class="dz-hint">
-          <span>GLB / GLTF</span><span>Draco 已压缩也可</span><span>可叠加多个模型</span>
+          <span>GLB / GLTF</span><span>Draco 已压缩也可</span><span>拖 1 个 = 替换 · 拖多个 = 叠加</span>
         </div>
       </div>
     </div>

@@ -1,7 +1,8 @@
 /**
  * main.js —— 页面编排：拖入 → 体检 → （可选）压缩 → 渲染 → 层级树/属性联动 → 下载
  *
- * 多模型：每次加载是**叠加**（上限 MAX_MODELS 个），不顶掉已有模型。
+ * 多模型：默认**替换**（拖 1 个、或点空状态区选文件 → 先清空再加载），
+ * 只有「添加模型」按钮和「一次拖入多个」才**叠加**（上限 MAX_MODELS 个）。
  * 左侧模型列表负责区分与切换；「全部模型」时层级树是各模型的并集，
  * 压缩 / 下载只作用于选中的单个模型（它们本来就是按单份字节做的）。
  *
@@ -352,6 +353,35 @@ function removeModelById(id) {
 }
 
 
+/**
+ * 清空场景里的全部模型（「替换加载」用）。
+ *
+ * 三件事必须一起做，否则会留下看不见的垃圾：
+ *   ① 从 viewer 的 modelGroup 摘掉根节点（不摘就还渲染着）；
+ *   ② 释放每份 BatchedMesh 的大缓冲（每份都有自己的 batch）；
+ *   ③ 把 sceneRoot 从「全部模型」的合并树根上摘掉（否则合并树还挂着旧构件）。
+ * 相机不在这里重新取景 —— 紧接着加载的新模型会按自己的包围盒 fit 一次，
+ * 中途 fit 旧包围盒只会让相机白飞一趟。
+ */
+function clearAllModels() {
+  const n = state.models.length;
+  if (!n) return 0;
+  viewer.clearModels();
+  for (const m of state.models) {
+    disposeBatched(m.batched);
+    if (treeAllRoot && m.sceneRoot?.parent === treeAllRoot) treeAllRoot.remove(m.sceneRoot);
+  }
+  state.models.length = 0;
+  state.activeId = null;
+  state.batched = null;
+  state.sceneRoot = null;
+  state.processed = null;
+  state.currentBytes = null;
+  renderModelList();
+  return n;
+}
+
+
 // ---------- 选中 ----------
 let selectedRecs = [];
 let lastRec = null;
@@ -635,15 +665,29 @@ function toast(msg, kind = '') {
   setTimeout(() => el.remove(), 3600);
 }
 
-// ---------- 打开文件 ----------
-$('btnOpen').onclick = () => $('fileInput').click();
-$('fileInput').onchange = (e) => {
-  const f = e.target.files?.[0];
-  if (f) loadFile(f);
-  e.target.value = '';
-};
+// ---------- 加载入口：三条路径，行为不互相影响 ----------
+//   1) 拖拽 1 个文件        → replace（清空场景再加载，默认行为）
+//   2) 拖拽多个文件          → add（依次叠加，最多 MAX_MODELS 个）
+//   3) 右上角「添加模型」    → add（文件选择框，叠加到当前场景）
+//   4) 空状态区点击          → replace（此时场景本来就是空的，等同首次加载）
+// 同一个 <input type=file> 被 3/4 共用，靠 dataset.mode 区分这次选中的文件按哪种模式加载；
+// 选完立刻复位成 replace，避免下一次误叠加。
+function openPicker(mode) {
+  const input = $('fileInput');
+  input.dataset.mode = mode;
+  input.click();
+}
 
-$('dropzone').onclick = () => $('fileInput').click();
+$('btnOpen').onclick = () => openPicker('add');
+$('dropzone').onclick = () => openPicker('replace');
+$('fileInput').onchange = (e) => {
+  const input = e.target;
+  const mode = input.dataset.mode === 'add' ? 'add' : 'replace';
+  input.dataset.mode = 'replace';
+  const f = input.files?.[0];
+  if (f) loadFile(f, mode);
+  input.value = '';
+};
 
 let dragDepth = 0;
 const dz = $('dropzone');
@@ -663,16 +707,52 @@ window.addEventListener('drop', (e) => {
   e.preventDefault();
   dragDepth = 0;
   dz.classList.remove('hover');
-  const f = e.dataTransfer?.files?.[0];
-  if (f) loadFile(f);
+  const all = [...(e.dataTransfer?.files || [])];
+  if (!all.length) return;
+  const files = all.filter((f) => /\.(glb|gltf)$/i.test(f.name));
+  if (!files.length) return toast('只能拖入 .glb / .gltf 文件', 'err');
+
+  // 拖 1 个 = 替换（默认）；一次拖多个 = 叠加 —— 用户明确拖来多份时是想一起看
+  if (files.length === 1) loadFile(files[0], 'replace');
+  else addFiles(files);
 });
 
-async function loadFile(file) {
+/**
+ * 一次叠加多个文件（拖拽多选 / 控制台 API 走这里）。
+ *
+ * 顺序 await：loadFile 内部有 busy 闸门，并发调用会互相挡掉，只能一串一串来。
+ * 超出上限的部分直接跳过并说明，不做“随机丢一个”这种用户猜不到的行为。
+ */
+async function addFiles(files) {
+  const room = MAX_MODELS - state.models.length;
+  if (room <= 0) {
+    toast(`最多同时叠加 ${MAX_MODELS} 个模型，请先在左侧移除一个再添加`, 'err');
+    return 0;
+  }
+  const batch = files.slice(0, room);
+  if (files.length > room) {
+    toast(`最多同时 ${MAX_MODELS} 个模型，本次只加载前 ${room} 个（其余 ${files.length - room} 个已跳过）`, 'err');
+  }
+  let ok = 0;
+  for (const f of batch) {
+    if (await loadFile(f, 'add')) ok++;
+  }
+  return ok;
+}
+
+/**
+ * @param {File} file
+ * @param {'replace'|'add'} mode replace = 清空场景再加载；add = 叠加到当前场景
+ * @returns {Promise<boolean>} 是否真的加载成功（批量叠加靠它报数）
+ */
+async function loadFile(file, mode = 'replace') {
   if (state.busy) return toast('正在处理上一个文件，稍候…', 'err');
   if (!/\.(glb|gltf)$/i.test(file.name)) return toast('请选择 .glb 文件', 'err');
-  if (state.models.length >= MAX_MODELS) {
+  if (mode === 'add' && state.models.length >= MAX_MODELS) {
     return toast(`最多同时叠加 ${MAX_MODELS} 个模型，请先在左侧移除一个再加载`, 'err');
   }
+  /** 替换模式下要清掉的旧模型数（在新文件解析完之前不清，失败也不至于白丢） */
+  const replacing = mode === 'replace' ? state.models.length : 0;
 
   state.busy = true;
   const baseName = file.name.replace(/\.(glb|gltf)$/i, '');
@@ -680,7 +760,12 @@ async function loadFile(file) {
   let stage = '读取文件';
 
   try {
-    progress('读取文件…', 4, `文件：${file.name}（${mb(file.size)}）${state.models.length ? `（已有 ${state.models.length} 个模型，将叠加）` : ''}`);
+    progress(
+      '读取文件…',
+      4,
+      `文件：${file.name}（${mb(file.size)}）` +
+        (replacing ? `，将替换当前 ${replacing} 个模型` : mode === 'add' && state.models.length ? `，将叠加到已有 ${state.models.length} 个模型上` : '')
+    );
     const raw = new Uint8Array(await file.arrayBuffer());
     state.rawBytes = raw;
 
@@ -714,7 +799,14 @@ async function loadFile(file) {
       state.matNote = '旧版高光材质转换失败，显示可能偏暗';
     }
 
-    // 3) 渲染（叠加到场景，不顶掉已有模型）
+    // 3) 渲染
+    //   replace：先清掉旧模型（新文件已经解析完、解码马上要挂场景了，此刻才清 ——
+    //            中途失败时用户原来的模型还在，不至于白丢）；
+    //   add：直接叠加，旧模型不受影响。
+    if (replacing) {
+      progress(null, 30, `替换：移除场景里原有的 ${replacing} 个模型，释放显存`);
+      clearAllModels();
+    }
     stage = '解码并渲染';
     progress('解码并渲染…', 30);
     const model = await renderBytes(state.fixedBytes, baseName, {
@@ -731,20 +823,26 @@ async function loadFile(file) {
     if (state.matAudit?.unsupported?.length) {
       toast(`材质扩展未支持：${state.matAudit.unsupported.join('、')}（会按默认材质显示）`, 'err');
     }
+    /** 替换 / 叠加在提示里说清楚，否则「模型还剩几个」全靠自己数 */
+    const modeNote = replacing
+      ? `（已替换原有 ${replacing} 个模型）`
+      : state.models.length > 1 ? `（叠加中，共 ${state.models.length} 个模型）` : '';
     if (state.inputCompressed) {
       toast(
-        `已加载。${tightReason(state.info)}不用再压 —— 想更小请用本地 Draco 工具处理 3ds Max 原始导出`,
+        `已加载${modeNote}。${tightReason(state.info)}不用再压 —— 想更小请用本地 Draco 工具处理 3ds Max 原始导出`,
         'ok'
       );
     } else if (state.info.flatHierarchy) {
-      toast('已加载。源文件节点是平铺的（无层级），已按 BIM 属性合成层级树', 'ok');
+      toast(`已加载${modeNote}。源文件节点是平铺的（无层级），已按 BIM 属性合成层级树`, 'ok');
     } else {
-      toast('已加载，可直接查看或点「压缩处理」', 'ok');
+      toast(`已加载${modeNote}，可直接查看或点「压缩处理」`, 'ok');
     }
+    return true;
   } catch (err) {
     console.error(err);
     progressDone(0);
     toast(`加载失败（${stage}）：${err?.message || err}`, 'err');
+    return false;
   } finally {
     state.busy = false;
     // 按钮在 renderBytes 里被设置过一次，那时 busy 还是 true；
@@ -1059,5 +1157,7 @@ window.__bim = {
   activateModel,
   removeModelById,
   toggleModelVisible,
-  addModelFiles: async (files) => { for (const f of files) await loadFile(f); },
+  /** 加载入口：默认 replace（与拖拽一致）；addModelFiles 走叠加（与「添加模型」按钮一致） */
+  loadFile,
+  addModelFiles: (files) => addFiles([...files]),
 };

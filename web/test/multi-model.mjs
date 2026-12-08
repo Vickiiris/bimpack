@@ -1,8 +1,9 @@
 /**
- * multi-model.mjs —— 同一场景叠加多个模型
+ * multi-model.mjs —— 同一场景叠加多个模型 / 拖拽替换
  *
  * 断言：
- *   - 连续加载两个 glb 后场景里是 2 个模型（不再互相顶掉），HUD / 列表合计正确
+ *   - 「添加模型」按钮连续加载两个 glb 后场景里是 2 个模型（不互相顶掉），HUD / 列表合计正确
+ *   - 拖 1 个文件 = 替换（旧模型被清掉并释放）；一次拖多个 = 依次叠加
  *   - 层级树「全部模型」= 两份构件的并集（分组按属性合并），选单个模型 = 只显示它
  *   - 单个模型可以隐藏 / 显示（根节点 visible），移除后释放并回退选中态
  *   - 相机取景覆盖所有模型（并集包围盒），加载第二个后不裁切
@@ -11,6 +12,7 @@
  * node test/multi-model.mjs
  */
 import { chromium } from 'playwright';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -35,18 +37,41 @@ const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
 
-const loadModel = async (file, expectCount) => {
+/** 叠加：点右上角「添加模型」（同一 #fileInput，靠 dataset.mode 区分） */
+const addModel = async (file, expectCount) => {
+  await page.click('#btnOpen');
   await page.setInputFiles('#fileInput', file);
   await page.waitForFunction((n) => window.__bim?.models().length === n, expectCount, { timeout: 120000 });
   await page.waitForTimeout(700);   // 等相机过渡（加模型是 460ms 的平滑取景）
+};
+
+/**
+ * 拖拽：真的走 drop 事件（不是调 API），验的是 window 上的那条分支。
+ * 文件内容 base64 传进页面，在浏览器里拼成 File，塞进 DataTransfer。
+ */
+const dropModels = async (files) => {
+  const items = files.map((f) => ({
+    name: path.basename(f),
+    b64: fs.readFileSync(f).toString('base64'),
+  }));
+  await page.evaluate((payload) => {
+    const dt = new DataTransfer();
+    for (const it of payload) {
+      const bin = atob(it.b64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      dt.items.add(new File([arr], it.name, { type: 'model/gltf-binary' }));
+    }
+    window.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  }, items);
 };
 
 await page.goto(URL, { waitUntil: 'domcontentloaded' });
 await page.waitForFunction(() => !!window.__bim);
 
 // ---- 1) 叠加两个模型 ----
-await loadModel(A, 1);
-await loadModel(B, 2);
+await addModel(A, 1);
+await addModel(B, 2);
 
 const afterLoad = await page.evaluate(() => ({
   count: window.__bim.viewer.models.length,
@@ -198,7 +223,8 @@ assert(empty.dropzone && empty.listHidden && empty.hudHidden,
 // ---- 8) 数量上限：第 5 个被拒绝 ----
 await page.goto(URL, { waitUntil: 'domcontentloaded' });
 await page.waitForFunction(() => !!window.__bim);
-for (let i = 0; i < 4; i++) await loadModel(A, i + 1);
+for (let i = 0; i < 4; i++) await addModel(A, i + 1);
+await page.click('#btnOpen');
 await page.setInputFiles('#fileInput', B);
 await page.waitForTimeout(900);
 const capped = await page.evaluate(() => ({
@@ -207,6 +233,34 @@ const capped = await page.evaluate(() => ({
 }));
 assert(capped.n === 4, `最多同时 4 个模型（实际 ${capped.n}）`);
 assert(capped.toast.includes('最多同时叠加'), `第 5 个给出明确提示（${capped.toast.split(' | ').pop()}）`);
+
+// ---- 9) 拖 1 个文件 = 替换（不叠加，旧模型清掉并释放）----
+await dropModels([A]);
+await page.waitForFunction(() => window.__bim.models().length === 1, null, { timeout: 120000 });
+await page.waitForTimeout(700);
+const replaced = await page.evaluate(() => ({
+  n: window.__bim.viewer.models.length,
+  names: window.__bim.models().map((m) => m.name),
+  rows: document.querySelectorAll('.model-row').length,
+  parts: document.getElementById('hudParts').textContent,
+}));
+assert(replaced.n === 1, `拖 1 个文件后场景只剩 1 个模型（原来 4 个，实际 ${replaced.n}）`);
+assert(replaced.names.join('|') === 'fixture-equipment.glb', `留下的是刚拖进来的那份（${replaced.names.join(' / ')}）`);
+assert(replaced.rows === 2 && replaced.parts === '19', `列表=全部+1 行、HUD=19 件（${replaced.rows} 行 / ${replaced.parts} 件）`);
+
+// ---- 10) 一次拖多个 = 依次叠加（不是随机挑一个）----
+await dropModels([A, B]);
+await page.waitForFunction(() => window.__bim.models().length === 3, null, { timeout: 120000 });
+await page.waitForTimeout(700);
+const multiDrop = await page.evaluate(() => ({
+  n: window.__bim.models().length,
+  names: window.__bim.models().map((m) => m.name),
+  parts: document.getElementById('hudParts').textContent,
+}));
+assert(multiDrop.n === 3, `一次拖 2 个 = 1 + 2（实际 ${multiDrop.n}）`);
+assert(multiDrop.names.slice(1).join('|') === 'fixture-equipment.glb|fixture-unified.glb',
+  `两份拖入的模型都在，顺序与拖入一致（${multiDrop.names.join(' / ')}）`);
+assert(multiDrop.parts === '56', `HUD 合计 19×2 + 18 = 56（实际 ${multiDrop.parts}）`);
 
 assert(!errors.length, `无页面报错${errors.length ? '：' + errors.slice(0, 3).join(' | ') : ''}`);
 

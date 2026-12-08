@@ -517,6 +517,22 @@ export function createViewer(canvas) {
     addModel({ id: '__single__', root, box });
   }
 
+  /**
+   * 清空场景里的所有模型（「替换加载」用）。
+   *
+   * 这里**不取景、不释放几何**：调用方紧接着就会 addModel 新模型（那时按新模型
+   * 一次性 fit 即可，中途 fit 一次旧包围盒只会让相机白飞一趟）；BatchedMesh 的
+   * 释放也归调用方，因为只有它知道每份 batch 对象存在哪个模型记录上。
+   */
+  function clearModels() {
+    stopAnim();
+    for (const m of models.slice()) detach(m.id);
+    models.length = 0;
+    modelBox.makeEmpty();
+    savedView = null;
+    return true;
+  }
+
 
   /**
    * 屏幕坐标拾取
@@ -578,6 +594,8 @@ export function createViewer(canvas) {
     get fps() { return fps; },
     get userMoved() { return userMoved; },
     setModel,
+    /** 清空所有模型（替换加载前调用，不取景） */
+    clearModels,
     addModel,
     removeModel,
     setModelVisible,
