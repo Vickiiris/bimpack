@@ -85,7 +85,20 @@ export function createViewer(canvas) {
   const raycaster = new THREE.Raycaster();
   const pointer = new THREE.Vector2();
 
-  let modelRoot = null;
+  /**
+   * 场景里的**多个模型**：各自一个根节点，统一挂在 modelGroup 下。
+   *
+   * 为什么不直接往 scene 上 add：换模型/移除模型时要能一次性摘干净，
+   * 而且层级树的「全部模型」也需要一个共同的根去 traverse。
+   * modelGroup 是单位变换，不改变任何模型的坐标 —— BIM 模型共用项目原点，
+   * 叠加时不做自动偏移（错位说明两份模型坐标系本来就不一致，该在导出前解决）。
+   */
+  const modelGroup = new THREE.Group();
+  modelGroup.name = '模型';
+  scene.add(modelGroup);
+  /** @type {{id:string, root:THREE.Object3D, box:THREE.Box3, visible:boolean}[]} */
+  const models = [];
+  /** 所有可见模型的并集包围盒（fit / 俯视 / 自动裁面都用它） */
   let modelBox = new THREE.Box3();
   let frameCb = null;
   let rafId = 0;
@@ -108,7 +121,7 @@ export function createViewer(canvas) {
     camera.updateProjectionMatrix();
     // 面板收起/展开会改变宽高比，没被用户动过就重新取景，保证一直"装得下"。
     // 这里必须是瞬时摆位：拖窗口时 ResizeObserver 会连续触发，动画会互相打架
-    if (!userMoved && modelRoot && !modelBox.isEmpty()) fit(modelBox, undefined, { animate: false });
+    if (!userMoved && models.length && !modelBox.isEmpty()) fit(modelBox, undefined, { animate: false });
   }
 
   const ro = new ResizeObserver(resize);
@@ -415,21 +428,95 @@ export function createViewer(canvas) {
     fit(modelBox, new THREE.Vector3(0, 1, 0.0001));
   }
 
-  function setModel(root, box = null) {
-    if (modelRoot) scene.remove(modelRoot);
-    modelRoot = root;
-    savedView = null;
-    stopAnim();
-    if (!root) {
-      modelBox.makeEmpty();
-      return;
+  /**
+   * 所有可见模型的并集包围盒 + 拉远上限。
+   *
+   * 每次增删/显隐都要重算：maxDistance 必须够到「看全所有可见模型」的距离，
+   * 否则加了第二个模型后滚轮又会被顶住（聚焦分支里同样的坑）。
+   */
+  function recomputeBox() {
+    modelBox.makeEmpty();
+    for (const m of models) {
+      if (!m.visible || !m.box || m.box.isEmpty()) continue;
+      modelBox.union(m.box);
     }
-    scene.add(root);
-    // 优先用调用方给的世界包围盒（批处理时顺手累出来的，比 setFromObject 可靠）
-    modelBox = (box && !box.isEmpty()) ? box.clone() : new THREE.Box3().setFromObject(root);
-    // 换模型直接摆到初始视角，别从上一个模型的视角飞过来
-    fit(modelBox, HOME_DIR, { animate: false });
+    if (modelBox.isEmpty()) return;
+    const radius = Math.max(modelBox.getBoundingSphere(new THREE.Sphere()).radius, 1e-3);
+    const need = distanceFor(radius, 1.18) * 2;
+    if (controls.maxDistance < need) controls.maxDistance = need;
   }
+
+  function findModel(id) {
+    return models.find((m) => m.id === id) || null;
+  }
+
+  /** 丢掉某个模型的根节点（不释放几何，释放由调用方做，它才知道 BatchedMesh 在哪） */
+  function detach(id) {
+    const i = models.findIndex((m) => m.id === id);
+    if (i < 0) return null;
+    const [m] = models.splice(i, 1);
+    modelGroup.remove(m.root);
+    return m;
+  }
+
+  /**
+   * 往场景里**叠加**一个模型。
+   *
+   * 第一个模型：瞬时摆到初始视角（加载完就该看见）；
+   * 之后每加一个：平滑飞到「所有可见模型的并集」—— 新模型通常离得远，
+   * 直接看会以为没加载上。返回点同时作废（取景范围变了）。
+   */
+  function addModel({ id, root, box }) {
+    if (!root) return false;
+    stopAnim();
+    if (findModel(id)) detach(id);      // 同一 id 重渲染（压缩后用新几何替换）
+    modelGroup.add(root);
+    const b = (box && !box.isEmpty()) ? box.clone() : new THREE.Box3().setFromObject(root);
+    const first = models.length === 0;
+    models.push({ id, root, box: b, visible: true });
+    recomputeBox();
+    savedView = null;
+    // 换/加模型都重新取景：第一次瞬时至位，之后平滑过渡（别让视角突然跳）
+    fit(modelBox, HOME_DIR, { animate: !first, duration: DUR_FIT });
+    return true;
+  }
+
+  /** 移除一个模型；还有别的模型就重新取景，全空则清空包围盒 */
+  function removeModel(id) {
+    stopAnim();
+    const m = detach(id);
+    if (!m) return null;
+    recomputeBox();
+    savedView = null;
+    if (!models.length) {
+      modelBox.makeEmpty();
+      return m;
+    }
+    fit(modelBox, HOME_DIR, { animate: true, duration: DUR_FIT });
+    return m;
+  }
+
+  /** 单个模型的显隐（不动相机；取消勾选即从画面消失，但仍占着内存） */
+  function setModelVisible(id, visible) {
+    const m = findModel(id);
+    if (!m) return false;
+    m.visible = visible !== false;
+    m.root.visible = m.visible;
+    recomputeBox();
+    return m.visible;
+  }
+
+  /** 老接口：整场景只留一个模型（脚本 / 测试里用），等价于清空后叠加 */
+  function setModel(root, box = null) {
+    stopAnim();
+    for (const m of models.slice()) detach(m.id);
+    models.length = 0;
+    modelBox.makeEmpty();
+    savedView = null;
+    if (!root) return;
+    addModel({ id: '__single__', root, box });
+  }
+
 
   /**
    * 屏幕坐标拾取
@@ -484,9 +571,16 @@ export function createViewer(canvas) {
     controls,
     raycaster,
     get modelBox() { return modelBox; },
+    /** 多模型的容器（层级树「全部模型」就在这个根上 traverse） */
+    get modelGroup() { return modelGroup; },
+    /** 已加载的模型列表（只读快照，别直接改） */
+    get models() { return models.slice(); },
     get fps() { return fps; },
     get userMoved() { return userMoved; },
     setModel,
+    addModel,
+    removeModel,
+    setModelVisible,
     fit,
     topView,
     focusOn,

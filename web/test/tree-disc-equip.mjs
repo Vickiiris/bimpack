@@ -11,7 +11,7 @@
  *     与第 1 层同名同色），再按 Revit 类别细分（风管 / 管道 / 电缆桥架 / 管道附件）
  *   - 建筑构件不并进设备分类：建筑 → 墙
  *   - 一级按业务序排（暖通 → 给排水 → 电气 → 建筑 → 智能化 → 管综），不是拼音序
- *   - 与其它档同源：叶子总数 = 构件总数（18），切换视图不重不漏
+ *   - 与其它档同源：叶子总数 = 构件总数（19），切换视图不重不漏
  *
  * node test/tree-disc-equip.mjs
  */
@@ -88,7 +88,8 @@ assert(byName('电气')?.kids.join(' / ') === '配电柜 / 其他设备',
 assert(!byName('安防'), '安防里只有智能设备，已整体并入「智能化」一级');
 assert(byName('智能化')?.kids.slice().sort().join(' / ') === '智慧安防 / 智能照明'.split(' / ').sort().join(' / '),
   `智能化下按系统名分组：${byName('智能化')?.kids.join(' / ')}`);
-assert(byName('建筑')?.kids.join(' / ') === '墙', '建筑构件不并进设备分类：建筑 → 墙');
+assert(byName('建筑')?.kids.join(' / ') === '洞口 / 墙',
+  `建筑构件不并进设备分类：建筑 → 洞口 / 墙（实际 ${byName('建筑')?.kids.join(' / ')}）`);
 // 管综：先按专业方向拆（与第 1 层同名同色），再按 Revit 类别细分
 assert(byName('管综')?.kids.join(' / ') === '暖通空调 / 给排水 / 电气 / 安防',
   `管综下先分专业方向（按业务序）：${byName('管综')?.kids.join(' / ')}`);
@@ -142,6 +143,10 @@ assert(at('暖通空调 > 风机盘管')?.count === 1, '暖通空调 > 风机盘
 assert(at('建筑 > 墙')?.count === 3,
   `建筑 > 墙 3 件（含电梯井道隔墙与 3H 防火板墙），实际 ${at('建筑 > 墙')?.count}`);
 assert(!info.top.some((t) => t.name === '消防'), '消防里没有墙 —— 防火板墙没被「防火」二字拉走');
+// 洞口：系统名称写着「弱电线槽」，但洞口是建筑构件 —— 不许出现在安防下面
+assert(at('建筑 > 洞口')?.count === 1, `建筑 > 洞口 1 件，实际 ${at('建筑 > 洞口')?.count}`);
+assert(!byName('安防'), '洞口没有被「弱电线槽」拉进安防（安防一级已并入智能化）');
+assert(!info.top.some((t) => t.name === '其他设备' && t.parent?.name === '安防'), '安防下没有「其他设备 › 洞口」');
 assert(!info.top.some((t) => t.name === '电梯设备'), '没有凭空出现「电梯设备」分类');
 
 // 悬浮提示：管综下的两层各是什么（专业方向 / Revit 类别），别把「专业」说成「设备分类」
@@ -179,7 +184,7 @@ assert(lampPath.join(' > ') === '智能化 > 智能照明 > 智能照明_筒灯0
   `手工智能化模型路径：${lampPath.join(' > ')}`);
 
 // 与其它视图同源：叶子数 = 构件数，且与主干视图一致
-assert(info.leafCount === 18 && info.leafCount === base.leaves,
+assert(info.leafCount === 19 && info.leafCount === base.leaves,
   `叶子 ${info.leafCount} 个 = 主干视图 ${base.leaves} 个 = 构件 ${base.recs} 个（切换视图不重不漏）`);
 assert(info.leafNames.includes('送风管 SF 1') && info.leafNames.includes('生活水箱 30m³'),
   '管综与设备的构件都还在树里');
@@ -232,7 +237,7 @@ const st = await p.evaluate(() => {
   walk(window.__bim.tree.root);
   return { on, off };
 });
-assert(st.off.length === 5 && st.on === 13, `隐藏 5 件管综，剩 13 件设备：${st.off.join('、')}`);
+assert(st.off.length === 5 && st.on === 14, `隐藏 5 件管综，剩 14 件设备：${st.off.join('、')}`);
 assert(st.off.includes('智能化_电缆桥架001'), '带「智能」的桥架仍归管综，跟着一起隐藏');
 assert(!st.off.includes('智能照明_筒灯001'), '智能化设备留在「智能化」一级里，没被管综带走');
 assert(!st.off.includes('生活水箱 30m³') && !st.off.includes('低压配电柜 GCS-1'), '设备没有被误隐藏');

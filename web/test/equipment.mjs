@@ -100,6 +100,11 @@ eq({ 'ifc_type': 'IfcDuctSegment' }, 'D-01', NON_EQUIP);
 eq({ 'ifc_type': 'IfcCableCarrierSegment' }, 'CT-01', NON_EQUIP);
 
 console.log('\n--- 建筑结构：一票否决，不许并入任何设备类型 ---');
+eq({ 'Category Name': '机械设备', 族: 'PM-洞口-矩形', 'Type Name': '洞口', '系统名称': '弱电线槽' },
+  'PM-洞口-矩形 洞口 [11624249]', NON_MEP, '洞口是建筑构件，不进安防/设备');
+eq({ 'Category Name': '机械设备', 族: 'PM-洞口-圆形', 'Type Name': '洞口' },
+  'PM-洞口-圆形 洞口 [1]', NON_MEP, '洞口（无系统字段）也归建筑结构');
+
 eq({ 'Category Name': '墙', 族: '基本墙', 'Type Name': '电梯井道轻质隔墙_ 150' }, '基本墙 电梯井道轻质隔墙_ 150', NON_MEP, '名字带「电梯」但它是墙');
 eq({ 'Category Name': '墙', 族: '基本墙', 'Type Name': '电梯井道轻质隔墙_ 200' }, '基本墙 电梯井道轻质隔墙_ 200', NON_MEP);
 eq({ 'Category Name': '结构框架', 族: '混凝土-矩形梁(无边)_电梯大堂&电梯大堂', 'Type Name': '1000 x 1500' }, '混凝土梁', NON_MEP, '带「电梯大堂」但不能算电梯设备');

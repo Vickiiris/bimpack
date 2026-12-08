@@ -23,6 +23,9 @@
  *   ① 模型自带 `专业` / `专业名称` 字段
  *   ①b **建筑构件类别一票否决**：墙 / 门 / 窗 / 楼板 / 梁 / 柱 / 幕墙 → 建筑（或结构）
  *      —— 防火板墙、防火门、防火卷帘名字里带「防火」，但它们是建筑构件，不进消防
+ *   ①c **洞口 / 预留洞一票否决**：类别 / 族 / 类型 / 名称里有「洞口、预留洞、孔洞…」→ 建筑
+ *      —— 洞口的 `系统名称` 写的是「这个洞为哪套系统留的」（弱电线槽 / 排烟），
+ *         不能据此把建筑洞口算成安防 / 电气设备
  *   ② **消防优先**：任一系统字段或类别含消防/排烟/喷淋/火警等词 → 消防
  *      （排烟风管属暖通设备、喷淋属给排水管材，但按 GB 55037 与消防各专项验收规范
  *        必须单列成独立系统，不能拆散到暖通/给排水里）
@@ -207,6 +210,34 @@ export function buildingCatCode(cat) {
 
 /** 类别是否建筑 / 结构构件（equipment.js 的建筑结构否决也用它，口径只维护一份） */
 export const isBuildingCat = (cat) => !!buildingCatCode(cat);
+
+/**
+ * 洞口 / 预留洞的词。
+ *
+ * 为什么单列：品茗等插件把「PM-洞口-矩形」挂在**机械设备**类别下（Revit 里
+ * 洞口类别本身也是「常规模型 / 机械设备」这类泛类别），所以 ①b 的类别表抓不到它；
+ * 而这类构件的 `系统名称` 往往写着它所服务的系统（弱电线槽 / 排烟），
+ * ② 消防优先、④ 系统语义就会把它判成安防 / 消防 —— 于是「建筑洞口」出现在
+ * 「安防 › 其他设备」下面。洞口是**建筑构件**（墙 / 楼板上开的洞），
+ * 不属于任何机电系统，所以在这里一票否决。
+ */
+const OPENING_WORDS = ['洞口', '预留洞', '孔洞', '墙洞', '板洞', '楼板洞', '套管洞'];
+
+/**
+ * 是否洞口类构件。
+ * 看类别 / 族 / 类型 / 名称 —— 模型的元数据常把洞口写成「机械设备 + 族 PM-洞口-矩形」，
+ * 光看类别会漏；名称里的「洞口 [11624249]」是最稳的线索。
+ */
+export function isOpening(props) {
+  const p = props || {};
+  const fields = [
+    cleanText(p['Category Name']), cleanText(p['类别']),
+    cleanText(p['族']), cleanText(p['Family Name']),
+    cleanText(p['Type Name']), cleanText(p['类型']),
+    cleanText(p['名称']), cleanText(p['Name']),
+  ];
+  return fields.some((t) => t && OPENING_WORDS.some((w) => t.includes(w)));
+}
 
 /* ------------------------------------------------------------------ *
  * BIM 语义层：IFC 实体 + OmniClass 编码
@@ -455,6 +486,13 @@ export function resolveDiscipline(props, opts = {}) {
   const buildCode = buildingCatCode(cat);
   if (buildCode) {
     return { code: buildCode, from: 'arch', detail: `类别「${cat}」是建筑构件` };
+  }
+
+  // ①c 洞口 / 预留洞：建筑构件，不属于任何机电系统。
+  //    `系统名称` 在这类构件上写的是「为哪套系统留的洞」（如 弱电线槽、排烟），
+  //    所以必须拦在 ② 消防优先 / ④ 系统语义之前，否则就会「洞口 › 安防」。
+  if (isOpening(p)) {
+    return { code: 'ARCH', from: 'opening', detail: '洞口 / 预留洞属建筑构件' };
   }
 
   // ② 消防优先：系统字段和构件字段都看（消防是职能口径，跨专业存在）

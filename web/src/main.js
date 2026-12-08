@@ -1,6 +1,10 @@
 /**
  * main.js —— 页面编排：拖入 → 体检 → （可选）压缩 → 渲染 → 层级树/属性联动 → 下载
  *
+ * 多模型：每次加载是**叠加**（上限 MAX_MODELS 个），不顶掉已有模型。
+ * 左侧模型列表负责区分与切换；「全部模型」时层级树是各模型的并集，
+ * 压缩 / 下载只作用于选中的单个模型（它们本来就是按单份字节做的）。
+ *
  * 两条路径刻意分开：
  *   「直接查看」：只修 asset.version，不动几何，秒开；
  *   「压缩处理」：meshopt 重编码 + 19 项属性校验，慢但能出交付级文件。
@@ -31,6 +35,15 @@ const mb = (n) => (n >= 1048576 ? (n / 1048576).toFixed(2) + ' MB' : (n / 1024).
 const num = (n) => Number(n || 0).toLocaleString('en-US');
 
 const state = {
+  /** 已加载的模型（可叠加多个）：见 attachModel / activateModel */
+  models: [],
+  /** 当前选中的模型 id；null = 全部模型（树的「全部」范围） */
+  activeId: null,
+  /** 层级树当前的数据范围 { id, root, recs }，搜索复位要用 */
+  treeScope: null,
+
+  // 下面这些是「当前模型」的快捷字段（压缩、下载、顶栏、属性都用它们）。
+  // 多模型时由 activateModel() 指到选中的那一个，避免到处改签名。
   fileName: '',
   rawBytes: null,      // 原始文件
   fixedBytes: null,    // 修过 asset.version
@@ -43,6 +56,11 @@ const state = {
   loadedOnce: false,
   inputCompressed: false, // 当前渲染的文件是否已压缩过（Draco / meshopt）
 };
+
+/** 一个场景里最多叠几个：再多就是显存与操作的双重负担（每份都是一套 BatchedMesh） */
+const MAX_MODELS = 4;
+const MODEL_COLORS = ['#2b6cff', '#e07a3c', '#2f9e6f', '#b3529b'];
+let modelSeq = 0;
 
 // ---------- 面板开关 ----------
 // 三栏布局靠 #layout 上的 no-left / no-right 两个类控制，
@@ -113,7 +131,7 @@ const syncModeHint = () => {
 };
 treeGroupEl.value = tree.mode;
 treeGroupEl.onchange = (e) => {
-  if (!state.sceneRoot || !state.batched) return;
+  if (!state.treeScope) return;
   const res = tree.setMode(e.target.value);
   syncModeHint();
   // 树重建后旧节点对象失效：只清「同一目标再双击」的身份，相机返回点仍由 viewer 保留
@@ -140,6 +158,199 @@ function collectRecs(node) {
   walk(node);
   return out;
 }
+
+// ---------- 多模型：注册表 / 切换 / 列表 ----------
+const activeModel = () => state.models.find((m) => m.id === state.activeId) || null;
+const modelById = (id) => state.models.find((m) => m.id === id) || null;
+
+/** 所有模型的「Object3D → rec[]」并起来，给「全部模型」那棵树用 */
+function mergedRecs() {
+  const all = new Map();
+  for (const m of state.models) {
+    for (const [obj, recs] of m.batched.objectToRecs) all.set(obj, recs);
+  }
+  return all;
+}
+
+/**
+ * 「全部模型」这棵树挂哪儿。
+ *
+ * 注意不能拿 viewer.modelGroup：那里面是批处理后的 BatchedMesh，
+ * 而 recs 的键是 gltf.scene 里的原始 Object3D。所以单独造一个**不在场景里**的
+ * 容器，把各模型的 sceneRoot 挂进去 —— 只用于 traverse，不参与渲染。
+ */
+let treeAllRoot = null;
+function treeRootAll() {
+  if (!treeAllRoot) {
+    treeAllRoot = new THREE.Group();
+    treeAllRoot.name = '全部模型';
+  }
+  for (const m of state.models) {
+    if (m.sceneRoot.parent !== treeAllRoot) treeAllRoot.add(m.sceneRoot);
+  }
+  return treeAllRoot;
+}
+
+/**
+ * 切换层级树的数据范围。
+ * @param {string|null} id 模型 id；null = 全部模型（在 viewer.modelGroup 上 traverse，各模型按属性合并展示）
+ */
+function useTreeScope(id) {
+  if (!state.models.length) {
+    state.treeScope = null;
+    const empty = tree.setModel(null, new Map());   // 树会显示「没有可显示的层级」
+    updateTreeCount(empty);
+    return empty;
+  }
+  const m = id ? modelById(id) : null;
+  const scope = m
+    ? { id: m.id, root: m.sceneRoot, recs: m.batched.objectToRecs }
+    : { id: null, root: treeRootAll(), recs: mergedRecs() };
+  state.treeScope = scope;
+  const res = tree.setModel(scope.root, scope.recs);
+  updateTreeCount(res);
+  return res;
+}
+
+/**
+ * 选中一个模型（null = 全部）。
+ *
+ * 同时把 state 里那批「当前模型」快捷字段指过去 —— 压缩、下载、顶栏、属性面板
+ * 都读这几个字段，多模型下它们必须跟着选择走，而不是跟着「最后一次加载」走。
+ */
+function activateModel(id) {
+  const m = id ? modelById(id) : null;
+  state.activeId = m ? m.id : null;
+
+  if (m) {
+    state.sceneRoot = m.sceneRoot;
+    state.batched = m.batched;
+    state.info = m.info;
+    state.rawBytes = m.rawBytes;
+    state.fixedBytes = m.fixedBytes;
+    state.currentBytes = m.currentBytes;
+    state.processed = m.processed;
+    state.inputCompressed = m.inputCompressed;
+    state.fileName = m.name;
+    updateTopbar(m.processed ? `${m.name}（已压缩）` : m.name, m.currentBytes?.length || m.size);
+  } else if (state.models.length) {
+    state.sceneRoot = null;
+    state.batched = null;
+    state.fileName = '';
+    summarizeTopbar();
+  } else {
+    // 全部移除：回到空状态，别留着一个指向已删模型的顶栏
+    state.sceneRoot = null;
+    state.batched = null;
+    state.fileName = '';
+    $('fileInfo').hidden = true;
+    $('hud').hidden = true;
+    $('dropzone').classList.remove('hidden');
+  }
+
+  renderModelList();
+  updateProcessButton();
+  useTreeScope(state.activeId);
+  updateHud();
+  focusTarget = null;   // 换范围 = 换树，旧节点身份作废
+}
+
+/** 「全部模型」时的顶栏：名字写数量，尺寸/顶点/压缩状态给合计 */
+function summarizeTopbar() {
+  $('fileInfo').hidden = !state.models.length;
+  const total = state.models.reduce((s, m) => s + (m.currentBytes?.length || m.size || 0), 0);
+  const verts = state.models.reduce((s, m) => s + (m.info?.vertices || 0), 0);
+  $('fileName').textContent = `全部模型 · ${state.models.length} 个`;
+  $('fileName').title = state.models.map((m) => m.name).join('\n');
+  $('chipSize').textContent = mb(total);
+  $('chipVerts').textContent = `${(verts / 1e6).toFixed(2)}M 顶点`;
+  const anyDraco = state.models.some((m) => m.info?.hasDraco || m.processed);
+  const chip = $('chipDraco');
+  chip.textContent = anyDraco ? '混合压缩' : '未压缩';
+  chip.className = 'chip ' + (anyDraco ? 'accent' : 'warn');
+}
+
+/** 左侧模型列表：一行一个模型（可显隐 / 移除）+ 顶部「全部模型」 */
+function renderModelList() {
+  const box = $('modelList');
+  if (!box) return;
+  if (!state.models.length) {
+    box.hidden = true;
+    box.innerHTML = '';
+    return;
+  }
+  box.hidden = false;
+
+  const allCount = state.models.reduce((s, m) => s + (m.batched?.stats.meshes || 0), 0);
+  const allRow = `
+    <div class="model-row${state.activeId === null ? ' active' : ''}" data-id="__all__" title="层级树显示全部模型，按专业 / 系统合并">
+      <span class="model-dot" style="--c:#8b93a1"></span>
+      <span class="model-name">全部模型</span>
+      <span class="model-sub">${num(allCount)} 件</span>
+    </div>`;
+
+  const rows = state.models.map((m, i) => {
+    const color = MODEL_COLORS[i % MODEL_COLORS.length];
+    const on = m.visible !== false;
+    return `
+    <div class="model-row${state.activeId === m.id ? ' active' : ''}${on ? '' : ' is-hidden'}" data-id="${m.id}" title="${esc(m.name)}">
+      <span class="model-dot" style="--c:${color}"></span>
+      <span class="model-name">${esc(m.name)}</span>
+      <span class="model-sub">${num(m.batched?.stats.meshes || 0)} 件</span>
+      <button class="model-eye${on ? ' on' : ''}" data-act="eye" title="${on ? '在场景中隐藏' : '在场景中显示'}">${on ? '◉' : '○'}</button>
+      <button class="model-x" data-act="remove" title="从场景移除（释放显存）">×</button>
+    </div>`;
+  }).join('');
+
+  box.innerHTML = allRow + rows;
+  box.querySelectorAll('.model-row').forEach((el) => {
+    const id = el.dataset.id;
+    el.onclick = (e) => {
+      const act = e.target.closest('button')?.dataset.act;
+      if (act === 'eye') {
+        e.stopPropagation();
+        toggleModelVisible(id);
+        return;
+      }
+      if (act === 'remove') {
+        e.stopPropagation();
+        removeModelById(id);
+        return;
+      }
+      activateModel(id === '__all__' ? null : id);
+      // 「全部模型」时树是合并的；选单个时告诉用户压缩/下载作用于它
+      if (id !== '__all__') toast(`层级树与压缩/下载已切到「${modelById(id)?.name}」`);
+    };
+  });
+}
+
+/** 单个模型在 3D 里显隐（层级树的勾选是「按分类隐藏」，这里是「按模型隐藏」） */
+function toggleModelVisible(id) {
+  const m = modelById(id);
+  if (!m) return;
+  const next = !(m.visible !== false);
+  viewer.setModelVisible(id, next);
+  m.visible = next;
+  renderModelList();
+  toast(next ? `已显示「${m.name}」` : `已隐藏「${m.name}」（仍占用内存，移除才会释放）`);
+}
+
+/** 从场景移除一个模型并释放它那份显存 */
+function removeModelById(id) {
+  const m = modelById(id);
+  if (!m) return;
+  const wasActive = state.activeId === id;
+  viewer.removeModel(id);
+  disposeBatched(m.batched);
+  if (treeAllRoot && m.sceneRoot?.parent === treeAllRoot) treeAllRoot.remove(m.sceneRoot);
+  state.models.splice(state.models.indexOf(m), 1);
+
+  // 选中态：移除的是当前模型 → 退到剩下的第一个；否则保持不变
+  const nextId = wasActive ? (state.models[0]?.id ?? null) : state.activeId;
+  activateModel(nextId);
+  toast(`已移除「${m.name}」${state.models.length ? '' : '，场景已清空'}`);
+}
+
 
 // ---------- 选中 ----------
 let selectedRecs = [];
@@ -201,6 +412,11 @@ function selectRec(rec) {
   selectedRecs = [rec];
   setHighlight(rec, true);
   lastRec = rec;
+  // 树当前只看某个模型、而点的是另一个模型的构件 → 先把树切过去，否则 reveal 找不到节点
+  const owner = ownerOf(rec);
+  if (owner && state.treeScope?.id && state.treeScope.id !== owner.id) {
+    activateModel(owner.id);
+  }
   if (rec.object) tree.reveal(rec.object);
   showProps([rec], null);
 }
@@ -270,17 +486,45 @@ function esc(s) {
 }
 
 // ---------- 3D 点选 ----------
+/**
+ * 在**所有可见模型**里拾取最近的构件。
+ *
+ * 不能只问 state.batched —— 那只代表当前选中的模型；叠加看的时候
+ * 点到另一个模型上的构件也得能选中，所以逐个模型 pick 再比距离。
+ */
+function pickRec(x, y) {
+  if (!state.models.length) return null;
+  return viewer.pick(x, y, (raycaster) => {
+    let best = null;
+    for (const m of state.models) {
+      if (!m.batched || m.visible === false) continue;
+      const hit = m.batched.pick(raycaster);
+      if (hit && (!best || hit.distance < best.distance)) best = hit;
+    }
+    return best;
+  });
+}
+
+/** 这个构件属于哪个模型（点选后要判断树要不要跟着切） */
+function ownerOf(rec) {
+  if (!rec?.object) return null;
+  for (const m of state.models) {
+    if (m.batched?.objectToRecs?.has(rec.object)) return m;
+  }
+  return null;
+}
+
 viewer.onClick((x, y) => {
-  if (!state.batched) return;
-  const hit = viewer.pick(x, y, (rc) => state.batched.pick(rc));
+  if (!state.models.length) return;
+  const hit = pickRec(x, y);
   if (hit?.rec) selectRec(hit.rec);
   else clearSelection(); // 点到空白处 = 取消高亮
 });
 
 /** 3D 里双击构件：选中 + 平滑飞过去；双击空白 = 回初始视角 */
 viewer.onDblClick((x, y) => {
-  if (!state.batched) return;
-  const hit = viewer.pick(x, y, (rc) => state.batched.pick(rc));
+  if (!state.models.length) return;
+  const hit = pickRec(x, y);
   if (hit?.rec) {
     selectRec(hit.rec);
     focusCamera(unionBox([hit.rec]), hit.rec.object);
@@ -336,6 +580,14 @@ function tightReason(info) {
 function updateProcessButton() {
   const btn = $('btnProcess');
   if (!state.loadedOnce) return;
+  // 「全部模型」不是一个可压缩的对象：压缩/下载都是对单份文件做的
+  if (!state.activeId && state.models.length) {
+    btn.textContent = '压缩处理';
+    btn.classList.remove('is-done');
+    btn.title = '先在左上角的模型列表里选一个模型 —— 压缩与下载都是对单份文件做的';
+    btn.disabled = true;
+    return;
+  }
   const info = state.info;
   const compressed = state.inputCompressed;
 
@@ -418,15 +670,17 @@ window.addEventListener('drop', (e) => {
 async function loadFile(file) {
   if (state.busy) return toast('正在处理上一个文件，稍候…', 'err');
   if (!/\.(glb|gltf)$/i.test(file.name)) return toast('请选择 .glb 文件', 'err');
+  if (state.models.length >= MAX_MODELS) {
+    return toast(`最多同时叠加 ${MAX_MODELS} 个模型，请先在左侧移除一个再加载`, 'err');
+  }
 
   state.busy = true;
-  state.fileName = file.name;
   const baseName = file.name.replace(/\.(glb|gltf)$/i, '');
   /** 出错时报给用户看是哪一步挂的 —— 光看 three 的原始报错根本猜不到 */
   let stage = '读取文件';
 
   try {
-    progress('读取文件…', 4, `文件：${file.name}（${mb(file.size)}）`);
+    progress('读取文件…', 4, `文件：${file.name}（${mb(file.size)}）${state.models.length ? `（已有 ${state.models.length} 个模型，将叠加）` : ''}`);
     const raw = new Uint8Array(await file.arrayBuffer());
     state.rawBytes = raw;
 
@@ -460,13 +714,19 @@ async function loadFile(file) {
       state.matNote = '旧版高光材质转换失败，显示可能偏暗';
     }
 
-    // 3) 渲染
+    // 3) 渲染（叠加到场景，不顶掉已有模型）
     stage = '解码并渲染';
     progress('解码并渲染…', 30);
-    await renderBytes(state.fixedBytes, baseName);
+    const model = await renderBytes(state.fixedBytes, baseName, {
+      name: file.name,
+      size: file.size,
+      rawBytes: raw,
+      info: state.info,
+      inputCompressed: state.inputCompressed,
+    });
 
     progressDone();
-    updateTopbar(file.name, file.size);
+    activateModel(model.id);
     if (state.matNote) toast(state.matNote, 'ok');
     if (state.matAudit?.unsupported?.length) {
       toast(`材质扩展未支持：${state.matAudit.unsupported.join('、')}（会按默认材质显示）`, 'err');
@@ -516,7 +776,7 @@ function makeNameResolver(gltf) {
 }
 
 /** 把字节渲染出来：GLTFLoader → 批处理 → 挂到场景 → 建树 */
-async function renderBytes(bytes, baseName) {
+async function renderBytes(bytes, baseName, opts = {}) {
   // 独占 buffer 时零拷贝；否则才 slice（slice 会复制整个文件，200MB 文件上很致命）
   const ab = (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
     ? bytes.buffer
@@ -524,9 +784,6 @@ async function renderBytes(bytes, baseName) {
   const gltf = await new Promise((resolve, reject) => {
     loader.parse(ab, '', resolve, reject);
   });
-
-  state.sceneRoot = gltf.scene;
-  state.currentBytes = bytes;
 
   progress(null, 46, `节点 ${num(gltf.scene.children.length)} 个根 · 开始批处理…`);
 
@@ -539,22 +796,44 @@ async function renderBytes(bytes, baseName) {
     nameOf,
     envMap: viewer.envMap,
   });
-  state.batched = batched;
+
+  // 同一模型重渲染（压缩后用新几何替换）：先把旧根摘掉、旧 BatchedMesh 释放，
+  // 否则每压一次就多占一份显存
+  const prev = opts.modelId ? modelById(opts.modelId) : null;
+  const oldBatched = prev?.batched || null;
+
+  const id = prev ? prev.id : `m${++modelSeq}`;
+  const model = prev || {
+    id,
+    name: opts.name || `${baseName}.glb`,
+    size: opts.size || bytes.length,
+    visible: true,
+  };
+  model.sceneRoot = gltf.scene;
+  model.batched = batched;
+  model.box = batched.box.clone();
+  model.info = opts.info || prev?.info || state.info;
+  model.rawBytes = opts.rawBytes || prev?.rawBytes || state.rawBytes;
+  model.fixedBytes = bytes;      // 渲染用的字节（修过元数据 / 材质）
+  model.currentBytes = bytes;
+  model.size = opts.size || model.size || bytes.length;
+  model.inputCompressed = opts.inputCompressed ?? prev?.inputCompressed ?? false;
+  model.processed = opts.processed ?? prev?.processed ?? null;
+  if (!prev) state.models.push(model);
 
   // 先把面板摆好再取景：面板开合会改宽高比，早了会按旧视口算距离
   if (!state.loadedOnce) {
     layout.left = true;
     layout.right = true;
+    applyLayout();
+    state.loadedOnce = true;
   }
-  applyLayout();
-  state.loadedOnce = true;
 
-  viewer.setModel(batched.group, batched.box);
-  focusTarget = null;   // 新模型 = 新初始视角
-
-  // 层级树用「原始 scene 结构」，批处理只是把几何搬进 BatchedMesh，Object3D 仍在
-  const res = tree.setModel(gltf.scene, batched.objectToRecs);
-  updateTreeCount(res);
+  // 叠加到场景（内部会按同一 id 先摘旧根，并对并集重新取景）
+  viewer.addModel({ id, root: batched.group, box: batched.box });
+  warnScaleMismatch(model);
+  if (oldBatched) disposeBatched(oldBatched);
+  focusTarget = null;
 
   $('dropzone').classList.add('hidden');
   $('hud').hidden = false;
@@ -565,17 +844,50 @@ async function renderBytes(bytes, baseName) {
   $('btnDownload').hidden = false;
   updateProcessButton();
 
-  updateHud(batched, gltf);
-
   progress(null, 92, `批处理完成：${batched.stats.meshes} 个几何 → ${batched.stats.drawCalls} 个 draw call（${batched.stats.buildMs} ms）`);
+  return model;
 }
 
-function updateHud(batched) {
-  const info = state.info;
-  $('hudDraw').textContent = num(batched.stats.drawCalls);
-  $('hudTri').textContent = num(info?.triangles || 0);
-  $('hudParts').textContent = num(batched.stats.meshes);
-  $('hudBatch').textContent = `${num(batched.stats.meshes)} → ${num(batched.stats.drawCalls)}`;
+/**
+ * 尺度不一致的提醒。
+ *
+ * BIM 导出常见事故：一份按毫米、一份按米。两者放进同一场景不会报错，
+ * 但小的那栋会缩成看不见的一点（反过来大的会把视距拉到几十万）。
+ * 这里只提醒、不自动缩放 —— 缩放哪一份、缩放多少，必须由人确认。
+ */
+function warnScaleMismatch(model) {
+  const diag = (b) => (b && !b.isEmpty() ? b.getSize(new THREE.Vector3()).length() : 0);
+  const dNew = diag(model.box);
+  if (!dNew) return;
+  for (const m of state.models) {
+    if (m === model) continue;
+    const d = diag(m.box);
+    if (!d) continue;
+    const ratio = dNew / d;
+    if (ratio > 50 || ratio < 1 / 50) {
+      const text = ratio > 1 ? `${Math.round(ratio)} 倍` : `1/${Math.round(1 / ratio)}`;
+      toast(`「${model.name}」与「${m.name}」尺度相差约 ${text}（可能一份按 mm、一份按 m 导出），叠加后会一大一小`, 'err');
+      return;
+    }
+  }
+}
+
+/** 释放一份批处理结果占的显存（BatchedMesh 的大缓冲） */
+function disposeBatched(batched) {
+  if (!batched?.batches) return;
+  for (const b of batched.batches) {
+    try { b.batch.dispose(); } catch { /* 已经释放过 */ }
+  }
+}
+
+/** HUD 统计按「所有已加载模型」合计（叠加看的时候要的是总量） */
+function updateHud() {
+  const list = state.models.length ? state.models : (state.batched ? [{ batched: state.batched, info: state.info }] : []);
+  const sum = (fn) => list.reduce((s, m) => s + (fn(m) || 0), 0);
+  $('hudDraw').textContent = num(sum((m) => m.batched?.stats.drawCalls));
+  $('hudTri').textContent = num(sum((m) => m.info?.triangles));
+  $('hudParts').textContent = num(sum((m) => m.batched?.stats.meshes));
+  $('hudBatch').textContent = `${num(sum((m) => m.batched?.stats.meshes))} → ${num(sum((m) => m.batched?.stats.drawCalls))}`;
 }
 
 function updateTopbar(name, size) {
@@ -601,6 +913,8 @@ function updateTopbar(name, size) {
 // ---------- 压缩处理 ----------
 $('btnProcess').onclick = async () => {
   if (state.busy || !state.fixedBytes) return;
+  const target = activeModel();
+  if (!target) return toast('先在模型列表里选一个模型 —— 压缩是对单份文件做的', 'err');
 
   // 已压缩的文件不让再压：量化后再解回 float32 只会更大（实测 63.6 → 115 MB）
   if (state.inputCompressed) {
@@ -644,15 +958,28 @@ $('btnProcess').onclick = async () => {
       progress(null, 90, `几何（世界坐标）：抽样 ${geo.sampledPrims} 图元，包围盒最大偏移 ${geo.maxBoxShift.toExponential(2)} 单位，整体尺度差 ${geo.sizeDiffPercent.toFixed(4)}%`);
     }
 
-    state.processed = { bytes: out, params, verify, geo, encMs };
+    const processed = { bytes: out, params, verify, geo, encMs };
+    state.processed = processed;
     state.inputCompressed = true; // 输出已是 meshopt，别再压一次
+    // 记到模型上：换到别的模型再切回来，压缩结果与按钮状态还在
+    target.processed = processed;
+    target.inputCompressed = true;
 
-    // 用压缩版重新渲染（顺便验证它真的能被 three 解开）
+    // 用压缩版重新渲染（顺便验证它真的能被 three 解开）。
+    // 传 modelId = 原地替换这一个模型，其它已叠加的模型不受影响。
     progress('用压缩结果重建场景…', 94);
-    await renderBytes(out, state.fileName.replace(/\.(glb|gltf)$/i, ''));
+    await renderBytes(out, target.name.replace(/\.(glb|gltf)$/i, ''), {
+      modelId: target.id,
+      name: target.name,
+      size: target.size,
+      rawBytes: target.rawBytes,
+      info: target.info,
+      inputCompressed: true,
+      processed,
+    });
+    activateModel(target.id);   // 树 / 顶栏 / 列表 / HUD 全部按新几何刷新
 
-    updateTopbar(state.fileName + ' （已压缩）', out.length);
-    $('chipSize').textContent = `${mb(state.rawBytes.length)} → ${mb(out.length)}`;
+    $('chipSize').textContent = `${mb(target.rawBytes.length)} → ${mb(out.length)}`;
     const c = $('chipDraco');
     c.textContent = '已压缩 meshopt';
     c.className = 'chip accent';
@@ -660,9 +987,10 @@ $('btnProcess').onclick = async () => {
     const totalMs = performance.now() - t0;
     progress(null, 100, `总耗时 ${(totalMs / 1000).toFixed(1)} s${heapMB() ? ` · 堆 ${heapMB().toFixed(0)} MB` : ''}`);
     progressDone(1600);
-    const ratio = (1 - out.length / state.rawBytes.length) * 100;
+    const srcLen = target.rawBytes?.length || out.length;
+    const ratio = (1 - out.length / srcLen) * 100;
     const pctText = (ratio >= 0 ? '−' : '+') + Math.abs(ratio).toFixed(1) + '%';
-    toast(`压缩完成：${mb(state.rawBytes.length)} → ${mb(out.length)}（${pctText}）`, 'ok');
+    toast(`压缩完成：${mb(srcLen)} → ${mb(out.length)}（${pctText}）`, 'ok');
   } catch (err) {
     console.error(err);
     progressDone(0);
@@ -675,10 +1003,12 @@ $('btnProcess').onclick = async () => {
 
 // ---------- 下载 ----------
 $('btnDownload').onclick = () => {
-  const bytes = state.processed?.bytes || state.currentBytes;
+  const m = activeModel();
+  if (!m) return toast('先在模型列表里选一个模型 —— 下载是对单份文件做的', 'err');
+  const bytes = m.processed?.bytes || m.currentBytes;
   if (!bytes) return;
-  const base = state.fileName.replace(/\.(glb|gltf)$/i, '');
-  const suffix = state.processed ? '_opt' : '_fixed';
+  const base = m.name.replace(/\.(glb|gltf)$/i, '');
+  const suffix = m.processed ? '_opt' : '_fixed';
   download(bytes, `${base}${suffix}.glb`);
   toast(`已下载 ${base}${suffix}.glb（${mb(bytes.length)}）`, 'ok');
 };
@@ -690,8 +1020,8 @@ $('treeSearch').oninput = (e) => {
   const q = e.target.value;
   searchTimer = setTimeout(() => {
     if (!q.trim()) {
-      if (state.sceneRoot && state.batched) {
-        updateTreeCount(tree.setModel(state.sceneRoot, state.batched.objectToRecs));
+      if (state.treeScope) {
+        updateTreeCount(tree.setModel(state.treeScope.root, state.treeScope.recs));
       }
       return;
     }
@@ -721,4 +1051,13 @@ window.addEventListener('keydown', (e) => {
 });
 
 // 便于自动化测试/排查：控制台里可以直接拿到核心对象
-window.__bim = { viewer, state, layout, tree };
+window.__bim = {
+  viewer, state, layout, tree,
+  // 多模型：测试与排查用
+  models: () => state.models,
+  get selection() { return selectedRecs; },
+  activateModel,
+  removeModelById,
+  toggleModelVisible,
+  addModelFiles: async (files) => { for (const f of files) await loadFile(f); },
+};

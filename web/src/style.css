@@ -148,6 +148,52 @@ html, body {
 }
 
 /* ---------- 层级树 ---------- */
+/* 多模型列表：一行一个模型，点行 = 让层级树 / 压缩 / 下载指向它 */
+.model-list {
+  flex: none;
+  max-height: 172px; overflow: auto;
+  padding: 6px 6px;
+  border-bottom: 1px solid var(--line-soft);
+  background: #fcfcfd;
+  scrollbar-width: thin;
+}
+.model-list::-webkit-scrollbar { width: 9px; }
+.model-list::-webkit-scrollbar-thumb { background: #dfe3e9; border-radius: 6px; }
+
+.model-row {
+  display: flex; align-items: center; gap: 6px;
+  height: 26px; padding: 0 4px 0 6px; border-radius: 6px;
+  cursor: pointer; user-select: none;
+  font-size: 12px; color: var(--muted);
+}
+.model-row:hover { background: #f4f6f9; }
+.model-row.active { background: var(--accent-soft); color: var(--text); }
+.model-row.active .model-name { color: var(--accent); font-weight: 600; }
+.model-row.is-hidden .model-name,
+.model-row.is-hidden .model-sub { opacity: 0.45; text-decoration: line-through; }
+
+.model-dot {
+  flex: none; width: 7px; height: 7px; border-radius: 50%;
+  background: var(--c, #8b93a1);
+}
+.model-name {
+  flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.model-sub { flex: none; color: var(--faint); font-variant-numeric: tabular-nums; }
+
+.model-eye, .model-x {
+  flex: none; width: 18px; height: 18px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 4px; background: transparent;
+  color: var(--faint); font-size: 11px; line-height: 1; cursor: pointer;
+  opacity: 0; transition: opacity 0.12s;
+}
+.model-row:hover .model-eye, .model-row:hover .model-x,
+.model-eye.on { opacity: 1; }
+.model-eye:hover, .model-x:hover { background: #e8ecf3; color: var(--text); }
+.model-x:hover { color: #b42318; }
+
 .tree-search {
   padding: 9px 12px; border-bottom: 1px solid var(--line-soft);
   display: flex; align-items: center; gap: 6px;

@@ -19,7 +19,7 @@
 
 import { setVisible } from './bim-batch.js';
 import { systemName } from './system-names.js';
-import { DISCIPLINES, classifyLeaves, disciplineCode, disciplineName } from './discipline.js';
+import { DISCIPLINES, classifyLeaves, disciplineCode, disciplineName, isOpening } from './discipline.js';
 import { equipmentKind, isKindLabel, kindRank, NON_EQUIP, OTHER_EQUIP, NON_MEP, SMART_KIND } from './equipment.js';
 import { UNKNOWN_LABEL, cleanText as clean, systemAbbr, systemKey, systemKeyOf, stripAbbrPrefix } from './system-key.js';
 
@@ -99,6 +99,9 @@ function kindOf(props, leaf) {
  */
 function equipOrCategory(props, leaf) {
   const kind = kindOf(props, leaf);
+  // 洞口 / 预留洞：模型常把它挂在「机械设备」类别下，直接显示类别会读成
+  // 「建筑 › 机械设备」。这类构件的语义就是洞口，按「洞口」分组更好认。
+  if (kind === NON_MEP && isOpening(props)) return '洞口';
   if (kind === NON_EQUIP || kind === NON_MEP) {
     return clean(props['Category Name']) || clean(props['类别']) || UNKNOWN_LABEL;
   }
@@ -148,7 +151,9 @@ export const GROUP_MODES = {
     fields: [
       { key: '专业', map: (raw, props, leaf) => disciplineName(disciplineCode(props, { name: leaf?.name })), code: (props, name) => disciplineCode(props, { name }), bulk: (leaves) => classifyLeaves(leaves), label: '专业' },
       // 系统键：属性优先；手工模型（无属性）用名字里的「系统名」兜底，见 systemKeyOf
-      { key: '系统名称', map: (raw, props, leaf) => sysKeyOfLeaf(props, leaf?.name), label: '系统', optional: true },
+      // 洞口 / 预留洞不属于任何系统：它的「系统名称」写的是为哪套系统留的洞，
+      // 挂到系统层会读成「建筑 › 弱电线槽」。返回空 = 这一层对洞口跳过。
+      { key: '系统名称', map: (raw, props, leaf) => (isOpening(props) ? '' : sysKeyOfLeaf(props, leaf?.name)), label: '系统', optional: true },
       { key: 'Category Name', optional: true },
       { key: 'Type Name', optional: true },
     ],
@@ -230,7 +235,7 @@ export const GROUP_MODES = {
     label: '系统›类别',
     hint: '换轴看系统：英文缩写定类别，编号不参与',
     fields: [
-      { key: '系统名称', map: (raw, props) => systemKey(props || { 系统名称: raw }), label: '系统' },
+      { key: '系统名称', map: (raw, props) => (isOpening(props) ? '' : systemKey(props || { 系统名称: raw })), label: '系统' },
       { key: 'Category Name' },
     ],
   },
