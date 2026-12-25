@@ -110,6 +110,10 @@ function tuneEnvMap(m, envMap) {
 function collect(scene, envMap) {
   const groups = new Map(); // material.uuid → { material, items: [] }
   const geoUse = new Map(); // geometry.uuid → 引用次数
+  /** 实例化网格（EXT_mesh_gpu_instancing → THREE.InstancedMesh，如绿化树）：
+   *  它们自带 instanceMatrix，不能按普通 Mesh 把世界矩阵烘进顶点再塞进 BatchedMesh，
+   *  否则会丢掉 788 个实例、只剩一份几何。单独收集，批处理结束后原样挂进场景。 */
+  const instanced = [];
   let skipped = 0;
   let fallbackMat = null;
 
@@ -133,7 +137,17 @@ function collect(scene, envMap) {
   }
 
   scene.traverse((o) => {
-    if (!o.isMesh || o.isSkinnedMesh || o.isInstancedMesh) return;
+    // 实例化网格：不进 BatchedMesh，单独收起来（原样渲染，保留全部实例）
+    if (o.isInstancedMesh) {
+      const g = o.geometry;
+      if (o.count > 0 && g && g.attributes.position && o.material && !Array.isArray(o.material)) {
+        instanced.push(o);
+      } else {
+        skipped++;
+      }
+      return;
+    }
+    if (!o.isMesh || o.isSkinnedMesh) return;
     const g = o.geometry;
     if (!g || !g.attributes.position) return;
     if (!o.material) { skipped++; return; }
@@ -151,7 +165,7 @@ function collect(scene, envMap) {
     geoUse.set(g.uuid, (geoUse.get(g.uuid) || 0) + 1);
   });
 
-  return { groups, geoUse, skipped };
+  return { groups, geoUse, skipped, instanced };
 }
 
 /**
@@ -248,7 +262,7 @@ export async function batchGLTFScene(scene, opts = {}) {
 
   scene.updateMatrixWorld(true);
   const tStart = performance.now();
-  const { groups, geoUse, skipped } = collect(scene, envMap);
+  const { groups, geoUse, skipped, instanced } = collect(scene, envMap);
 
   const total = [...groups.values()].reduce((a, g) => a + g.items.length, 0);
   onProgress({ done: 0, total, phase: 'collect' });
@@ -328,8 +342,38 @@ export async function batchGLTFScene(scene, opts = {}) {
   }
 
   for (const g of trash) g.dispose();
-  // 原始几何已拷进 BatchedMesh 的大缓冲，GPU 侧可以释放；Object3D 保留给层级树用
-  scene.traverse((o) => { if (o.isMesh) o.geometry.dispose(); });
+
+  // 实例化网格（绿化树等）：不并进 BatchedMesh，但必须进渲染场景。
+  // 做法是新建一个共享 geometry / instanceMatrix / material 的 InstancedMesh 挂到
+  // group 下（零额外显存），并把世界矩阵直接写进 matrix —— 这样既不破坏
+  // gltf.scene 的原始层级（层级树仍能看到这些节点），又保留了全部实例与 draw call。
+  const instancedRendered = [];
+  const instancedGeos = new Set();
+  for (const inst of instanced) {
+    const geo = inst.geometry;
+    instancedGeos.add(geo.uuid);
+    if (inst.boundingBox === null) inst.computeBoundingBox();
+    if (inst.boundingBox) modelBox.union(inst.boundingBox.clone().applyMatrix4(inst.matrixWorld));
+
+    const rendered = new THREE.InstancedMesh(geo, inst.material, inst.instanceMatrix.count);
+    rendered.name = inst.name || 'InstancedMesh';
+    rendered.count = inst.count;
+    rendered.instanceMatrix = inst.instanceMatrix;       // 共享缓冲，不复制
+    if (inst.instanceColor) rendered.instanceColor = inst.instanceColor;
+    rendered.matrixAutoUpdate = false;
+    rendered.matrix.copy(inst.matrixWorld);
+    rendered.matrixWorldNeedsUpdate = true;
+    rendered.computeBoundingBox();
+    rendered.computeBoundingSphere();
+    group.add(rendered);
+    instancedRendered.push(rendered);
+  }
+
+  // 原始几何已拷进 BatchedMesh 的大缓冲，GPU 侧可以释放；Object3D 保留给层级树用。
+  // 实例化网格的几何还被上面的 rendered 引用着，不能释放。
+  scene.traverse((o) => {
+    if (o.isMesh && !instancedGeos.has(o.geometry?.uuid)) o.geometry.dispose();
+  });
 
   const ms = performance.now() - tStart;
   onProgress({ done: total, total, phase: 'done' });
@@ -338,10 +382,14 @@ export async function batchGLTFScene(scene, opts = {}) {
     group,
     batches,
     objectToRecs,
+    /** 挂进 group 的实例化网格（与 batches 一起负责显存释放） */
+    instanced: instancedRendered,
     box: modelBox,
     stats: {
-      drawCalls: batches.length,
+      drawCalls: batches.length + instancedRendered.length,
       meshes: total,
+      instanced: instancedRendered.length,
+      instances: instancedRendered.reduce((a, m) => a + m.count, 0),
       skipped,
       vertexCount: batches.reduce((a, b) => a + b.batch.geometry.attributes.position.count, 0),
       buildMs: Math.round(ms),

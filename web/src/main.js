@@ -942,7 +942,10 @@ async function renderBytes(bytes, baseName, opts = {}) {
   $('btnDownload').hidden = false;
   updateProcessButton();
 
-  progress(null, 92, `批处理完成：${batched.stats.meshes} 个几何 → ${batched.stats.drawCalls} 个 draw call（${batched.stats.buildMs} ms）`);
+  const instNote = batched.stats.instanced
+    ? `，另有 ${num(batched.stats.instanced)} 组实例化网格（${num(batched.stats.instances)} 个实例）原样渲染`
+    : '';
+  progress(null, 92, `批处理完成：${batched.stats.meshes} 个几何 → ${batched.stats.drawCalls} 个 draw call${instNote}（${batched.stats.buildMs} ms）`);
   return model;
 }
 
@@ -970,12 +973,26 @@ function warnScaleMismatch(model) {
   }
 }
 
-/** 释放一份批处理结果占的显存（BatchedMesh 的大缓冲） */
+/** 释放一份批处理结果占的显存（BatchedMesh 的大缓冲 + 实例化网格的几何/材质/贴图） */
 function disposeBatched(batched) {
-  if (!batched?.batches) return;
-  for (const b of batched.batches) {
+  if (!batched) return;
+  for (const b of batched.batches || []) {
     try { b.batch.dispose(); } catch { /* 已经释放过 */ }
   }
+  // 实例化网格（绿化树等）不归 BatchedMesh 管，要单独释放
+  for (const inst of batched.instanced || []) {
+    try { inst.geometry?.dispose(); } catch { /* 已经释放过 */ }
+    const mats = Array.isArray(inst.material) ? inst.material : [inst.material];
+    for (const mat of mats) {
+      if (!mat) continue;
+      for (const k of Object.keys(mat)) {
+        const v = mat[k];
+        if (v && v.isTexture) { try { v.dispose(); } catch { /* 已经释放过 */ } }
+      }
+      try { mat.dispose(); } catch { /* 已经释放过 */ }
+    }
+  }
+  if (batched.instanced) batched.instanced.length = 0;
 }
 
 /** HUD 统计按「所有已加载模型」合计（叠加看的时候要的是总量） */
