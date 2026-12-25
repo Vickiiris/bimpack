@@ -313,13 +313,13 @@ html, body {
 .ctx-item:hover { background: var(--accent-soft); color: var(--accent); }
 
 /* ---------- 视口 ---------- */
-.stage { position: relative; min-width: 0; background: #eef0f4; overflow: hidden; }
+.stage { position: relative; min-width: 0; background: #d9dee6; overflow: hidden; }
 #canvas { display: block; width: 100%; height: 100%; }
 
 .dropzone {
   position: absolute; inset: 0;
   display: flex; align-items: center; justify-content: center;
-  background: #eef0f4;
+  background: #d9dee6;
   transition: background 0.15s;
 }
 .dropzone.hover { background: #e3ecff; }

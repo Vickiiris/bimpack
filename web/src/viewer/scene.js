@@ -18,7 +18,9 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-const BG = 0xeef0f4;
+// 视口背景：原来 0xeef0f4 几乎纯白，适应视图时模型只占画面一小块，整页看起来一片白；
+// 压到浅灰蓝后画面有层次，模型也更显色。
+const BG = 0xd9dee6;
 
 export function createViewer(canvas) {
   const renderer = new THREE.WebGLRenderer({
@@ -66,18 +68,21 @@ export function createViewer(canvas) {
   // 光照：环境贴图给基础亮度与环境反射，方向光只负责明暗关系。
   // 加了 IBL 之后方向光相应减弱 —— 两者的总能量要和原来只靠灯时接近，
   // 否则模型会整体发白（这也是「加了环境贴图反而更难看」的常见原因）。
-  const hemi = new THREE.HemisphereLight(0xffffff, 0xd6dbe3, 1.35);
+  // 2026-12-25 再收一档：原来 hemi 1.35 + key 1.5 + fill 0.55 + rim 0.4 的总辐照度
+  // 约 3.0，0.78 反照率的白墙算下来线性亮度 >1，经 ACES 后几乎全白、模型发灰发白；
+  // 现在合计约 2.2（白墙线性 ≈0.75），白墙不再过曝、彩色材质也更显色。
+  const hemi = new THREE.HemisphereLight(0xffffff, 0xd6dbe3, 0.95);
   scene.add(hemi);
 
-  const key = new THREE.DirectionalLight(0xffffff, 1.5);
+  const key = new THREE.DirectionalLight(0xffffff, 1.15);
   key.position.set(1, 2.2, 1.4);
   scene.add(key);
 
-  const fill = new THREE.DirectionalLight(0xffffff, 0.55);
+  const fill = new THREE.DirectionalLight(0xffffff, 0.4);
   fill.position.set(-1.4, 0.8, -1);
   scene.add(fill);
 
-  const rim = new THREE.DirectionalLight(0xffffff, 0.4);
+  const rim = new THREE.DirectionalLight(0xffffff, 0.25);
   rim.position.set(0, -1, 0.6);
   scene.add(rim);
 
