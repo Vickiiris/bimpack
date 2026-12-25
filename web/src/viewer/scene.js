@@ -25,6 +25,14 @@ export function createViewer(canvas) {
     canvas,
     antialias: true,
     powerPreference: 'high-performance',
+    // 对数深度缓冲：24 位普通深度缓冲的精度 Δz ≈ z² / (near × 2²⁴)，而本查看器为了能
+    // 贴到构件上看，near 会随取景距离压到 0.01~0.4（见 updateClip），far 又是取景半径
+    // ×200（约 8 万米）。于是 100~250 m 的常用观察距离上精度只剩 2~5 cm，near 更小时
+    // 可达 10 cm 以上；而本模型里场坪/道路/铺装/绿植等叠层地面彼此只差 1~5 cm，深度
+    // 比较会在两三层之间逐行翻转，表现为成片条纹/花斑闪烁（z-fighting）。
+    // 对数深度把深度值按 log2 分布，精度与距离近似成正比：170 m 处约 0.1 mm、
+    // 600 m 处约 0.4 mm，比普通深度高 2~3 个数量级；既不牺牲近裁面、也不改变取景。
+    logarithmicDepthBuffer: true,
   });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
