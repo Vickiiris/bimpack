@@ -25,6 +25,12 @@ export function createViewer(canvas) {
     canvas,
     antialias: true,
     powerPreference: 'high-performance',
+    // 对数深度缓冲：24 位普通深度精度 Δz≈z²/(near×2²⁴)，而本模型有 128 组叠层地面
+    // 彼此只差 0~6 mm（如 建筑地面 × DK___52 差 1 mm、场坪6 × 场坪1 差 2 mm），
+    // 普通深度在 300 m 外精度就有 1~3 mm，必然逐行翻转成条纹（z-fighting）。
+    // 对数深度把精度变成与距离成正比（150 m≈0.1 mm、350 m≈0.25 mm、1 km≈0.7 mm），
+    // 不牺牲近裁面、不改取景，配合下面「固定近裁面」的比例才能压住毫米级叠层。
+    logarithmicDepthBuffer: true,
   });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -253,17 +259,14 @@ export function createViewer(canvas) {
    * 反过来，如果为了让远处可见把 far 一次性放大，近距离又会 z-fighting。
    * 所以每帧按 d 重算：near 取 d/100（不许小于 0.01），far 取 max(d×4, 取景半径×200)。
    *
-   * near 的比例很关键（对齐 gltfviewer 的 near = 模型对角线/100、far = 对角线×100）：
-   * 24 位深度缓冲精度 Δz ≈ z² / (near × 2²⁴)，near 越小精度越差。之前取 d/3000，
-   * 全景时 near 只有 0.38、150 m 处精度 27 mm，场坪/道路/铺装/绿植这些只差 1~5 cm
-   * 的叠层地面就会逐行翻转成条纹花斑（z-fighting）。改成 d/100 后全景 near≈8
-   * （与 gltfviewer 的 size/100 一致），150 m 处精度 0.9 mm、全景处约 7 mm。
+   * near 的比例对齐 gltfviewer（near = 模型对角线/100 ≈ 半径/50、far = 对角线×100）：
+   * 关键不是跟着取景距离缩（d/100 在 150 m 时只有 1.5 m），而是**固定在大约
+   * clipRadius/50**（全景时 ≈ 8 m，和 gltfviewer 的 size/100 一致），只有拉近到
+   * 很近（d/10 小于它）时才跟着缩小，保证贴构件看时不被裁掉。
    */
   function updateClip() {
     const d = Math.max(camera.position.distanceTo(controls.target), 1e-6);
-    // near 跟着 d 走（d/100），拉得越远近裁面越大，保证深度精度；
-    // 上限再压一个 clipRadius/50（≈ 模型对角线/100），贴着构件看时不会被裁掉。
-    const near = Math.max(0.01, Math.min(d / 100, clipRadius / 50));
+    const near = Math.max(0.01, Math.min(clipRadius / 50, d / 10));
     const far = Math.max(d * 4, clipRadius * 200);
     if (Math.abs(near - camera.near) > camera.near * 1e-3 || Math.abs(far - camera.far) > camera.far * 1e-3) {
       camera.near = near;
@@ -347,7 +350,7 @@ export function createViewer(canvas) {
     camera.far = keep.far;
     camera.updateProjectionMatrix();
 
-    const near = Math.max(0.01, Math.min(radius / 100, dist / 100));
+    const near = Math.max(0.01, Math.min(radius / 50, dist / 10));
     const far = dist + radius * 200;
 
     /**
