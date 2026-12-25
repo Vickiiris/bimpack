@@ -25,14 +25,6 @@ export function createViewer(canvas) {
     canvas,
     antialias: true,
     powerPreference: 'high-performance',
-    // 对数深度缓冲：24 位普通深度缓冲的精度 Δz ≈ z² / (near × 2²⁴)，而本查看器为了能
-    // 贴到构件上看，near 会随取景距离压到 0.01~0.4（见 updateClip），far 又是取景半径
-    // ×200（约 8 万米）。于是 100~250 m 的常用观察距离上精度只剩 2~5 cm，near 更小时
-    // 可达 10 cm 以上；而本模型里场坪/道路/铺装/绿植等叠层地面彼此只差 1~5 cm，深度
-    // 比较会在两三层之间逐行翻转，表现为成片条纹/花斑闪烁（z-fighting）。
-    // 对数深度把深度值按 log2 分布，精度与距离近似成正比：170 m 处约 0.1 mm、
-    // 600 m 处约 0.4 mm，比普通深度高 2~3 个数量级；既不牺牲近裁面、也不改变取景。
-    logarithmicDepthBuffer: true,
   });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -259,13 +251,19 @@ export function createViewer(canvas) {
    * 为什么必须这样：聚焦一个构件后相机距离很小，如果 far 还停在那里算出的值，
    * 用户一旦用滚轮往外拉，整栋楼就会被远裁面切掉 —— 表现正是「滚轮往下拉看不到东西、回不去」。
    * 反过来，如果为了让远处可见把 far 一次性放大，近距离又会 z-fighting。
-   * 所以每帧按 d 重算：near 取 d/5000（不许小于 0.01），far 取 max(d×4, 取景半径×200)。
+   * 所以每帧按 d 重算：near 取 d/100（不许小于 0.01），far 取 max(d×4, 取景半径×200)。
+   *
+   * near 的比例很关键（对齐 gltfviewer 的 near = 模型对角线/100、far = 对角线×100）：
+   * 24 位深度缓冲精度 Δz ≈ z² / (near × 2²⁴)，near 越小精度越差。之前取 d/3000，
+   * 全景时 near 只有 0.38、150 m 处精度 27 mm，场坪/道路/铺装/绿植这些只差 1~5 cm
+   * 的叠层地面就会逐行翻转成条纹花斑（z-fighting）。改成 d/100 后全景 near≈8
+   * （与 gltfviewer 的 size/100 一致），150 m 处精度 0.9 mm、全景处约 7 mm。
    */
   function updateClip() {
     const d = Math.max(camera.position.distanceTo(controls.target), 1e-6);
-    // near 跟着 d 走（d/3000）：拉得越远，近裁面越大，深度精度才够；
-    // 上限再压一个 clipRadius/50，贴着构件看时不会被裁掉。
-    const near = Math.max(0.01, Math.min(d / 3000, clipRadius / 50));
+    // near 跟着 d 走（d/100），拉得越远近裁面越大，保证深度精度；
+    // 上限再压一个 clipRadius/50（≈ 模型对角线/100），贴着构件看时不会被裁掉。
+    const near = Math.max(0.01, Math.min(d / 100, clipRadius / 50));
     const far = Math.max(d * 4, clipRadius * 200);
     if (Math.abs(near - camera.near) > camera.near * 1e-3 || Math.abs(far - camera.far) > camera.far * 1e-3) {
       camera.near = near;
@@ -349,7 +347,7 @@ export function createViewer(canvas) {
     camera.far = keep.far;
     camera.updateProjectionMatrix();
 
-    const near = Math.max(0.01, Math.min(radius / 2000, dist / 5000));
+    const near = Math.max(0.01, Math.min(radius / 100, dist / 100));
     const far = dist + radius * 200;
 
     /**
