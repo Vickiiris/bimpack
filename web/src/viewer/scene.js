@@ -119,6 +119,11 @@ export function createViewer(canvas) {
   rim.position.set(0, -1, 0.6);
   scene.add(rim);
 
+  /** 切换视口背景色（浅色 / 深色模式由 main.js 的 applyTheme 调） */
+  function setBackground(hex) {
+    scene.background = new THREE.Color(hex);
+  }
+
   // 地面网格：给尺度感知，可随时关
   const grid = new THREE.GridHelper(400, 40, 0xc9cfd8, 0xdde2e8);
   grid.material.transparent = true;
@@ -640,6 +645,7 @@ export function createViewer(canvas) {
     get models() { return models.slice(); },
     get fps() { return fps; },
     get userMoved() { return userMoved; },
+    setBackground,
     setModel,
     /** 清空所有模型（替换加载前调用，不取景） */
     clearModels,

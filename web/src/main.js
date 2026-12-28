@@ -100,8 +100,31 @@ $('btnShowAll').onclick = () => {
 };
 $('btnCloseRight').onclick = () => setPanel('right', false);
 
+// ---------- 主题（深色 / 浅色） ----------
+const THEME_KEY = 'bimpack-theme';
+const BG_LIGHT = 0xd9dee6;
+const BG_DARK = 0x1b1f27;
+
+/** 应用主题：html[data-theme] 驱动 CSS 变量，视口背景同步换色，并记住选择 */
+function applyTheme(theme) {
+  const dark = theme === 'dark';
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  const ico = $('themeIco'), label = $('themeLabel');
+  if (ico) ico.textContent = dark ? '☀' : '☾';
+  if (label) label.textContent = dark ? '浅色' : '深色';
+  viewer.setBackground(dark ? BG_DARK : BG_LIGHT);
+  try { localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light'); } catch { /* 隐私模式下忽略 */ }
+}
+function initTheme() {
+  let saved = null;
+  try { saved = localStorage.getItem(THEME_KEY); } catch { /* 忽略 */ }
+  applyTheme(saved === 'dark' ? 'dark' : 'light');
+  $('btnTheme').onclick = () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+}
+
 // ---------- 视口 ----------
 const viewer = createViewer($('canvas'));
+initTheme();
 const dracoLoader = new DRACOLoader()
   .setDecoderPath(`${BASE}draco/`)
   .setDecoderConfig({ type: 'js' }) // 我们只放了 asm.js 版 decoder，别让 three 去找 wasm
