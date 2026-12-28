@@ -40,7 +40,8 @@ export function createViewer(canvas) {
   });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  // 色调映射对齐 gltfviewer：LinearToneMapping + 曝光 1.0（ACES 会把高光压灰、颜色发闷）
+  renderer.toneMapping = THREE.LinearToneMapping;
   renderer.toneMappingExposure = 1.0;
 
   const scene = new THREE.Scene();
@@ -62,25 +63,17 @@ export function createViewer(canvas) {
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
   let envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-  // 注意 three r170 的一个坑：只要场景里有 environment，**逐材质的 envMapIntensity
-  // 就会被忽略**（WebGLRenderer 用 scene.environmentIntensity 覆盖它）。
-  // 所以这里场景级强度给 0，改由 bim-batch 把这张贴图挂到真正需要它的材质上
-  // （金属 / 透射玻璃），电介质完全不受影响 —— 灰墙不会被洗白。
+  // 对齐 gltfviewer：scene.environment 全材质生效，漫反射 + 高光都吃 IBL（不再只给金属/玻璃挂 envMap）。
+  // gltfviewer 强度是 1.0，但这套模型大量白/浅灰材质（反照率≈0.8）在 LinearToneMapping 下会直接过曝
+  // 成一片白（实测白像素 39%），这里压到 0.7：平均亮度 152 与 gltfviewer 实测 153 对齐、白墙不过曝。
   scene.environment = envTex;
-  scene.environmentIntensity = 0;
+  scene.environmentIntensity = 0.7;
 
-  /** 换环境贴图：同步场景与已经挂上旧贴图的材质（金属 / 透射玻璃，见 bim-batch 的 tuneEnvMap） */
+  /** 换环境贴图：HDR 加载完成后替换场景环境（全材质自动生效） */
   function applyEnvMap(next) {
-    const prev = envTex;
-    if (!next || next === prev) return;
+    if (!next || next === envTex) return;
     envTex = next;
     scene.environment = next;
-    scene.environmentIntensity = 0;
-    modelGroup.traverse((o) => {
-      const m = o.material;
-      if (!m || Array.isArray(m)) return;
-      if (m.envMap === prev) { m.envMap = next; m.needsUpdate = true; }  // 模型自带的 envMap 不动
-    });
   }
 
   new RGBELoader()
@@ -98,26 +91,17 @@ export function createViewer(canvas) {
       (err) => console.warn('[scene] HDR 环境贴图加载失败，继续使用内置 RoomEnvironment：', err),
     );
 
-  // 光照：环境贴图给基础亮度与环境反射，方向光只负责明暗关系。
-  // 加了 IBL 之后方向光相应减弱 —— 两者的总能量要和原来只靠灯时接近，
-  // 否则模型会整体发白（这也是「加了环境贴图反而更难看」的常见原因）。
-  // 2026-12-25 再收一档：原来 hemi 1.35 + key 1.5 + fill 0.55 + rim 0.4 的总辐照度
-  // 约 3.0，0.78 反照率的白墙算下来线性亮度 >1，经 ACES 后几乎全白、模型发灰发白；
-  // 现在合计约 2.2（白墙线性 ≈0.75），白墙不再过曝、彩色材质也更显色。
-  const hemi = new THREE.HemisphereLight(0xffffff, 0xd6dbe3, 0.95);
-  scene.add(hemi);
-
-  const key = new THREE.DirectionalLight(0xffffff, 1.15);
-  key.position.set(1, 2.2, 1.4);
-  scene.add(key);
-
-  const fill = new THREE.DirectionalLight(0xffffff, 0.4);
-  fill.position.set(-1.4, 0.8, -1);
-  scene.add(fill);
-
-  const rim = new THREE.DirectionalLight(0xffffff, 0.25);
-  rim.position.set(0, -1, 0.6);
-  scene.add(rim);
+  // 光照对齐 gltfviewer（three-gltf-viewer）：
+  //   环境贴图（HDR，scene.environment，强度 1）
+  //   + AmbientLight 0.3
+  //   + DirectionalLight 0.8π，仰角 45°、挂在相机上（方向随视角固定，转视角明暗关系不变）
+  // 相机要进场景图，挂在相机上的灯才会被渲染器收集。
+  scene.add(camera);
+  const ambient = new THREE.AmbientLight(0xffffff, 0.3);
+  camera.add(ambient);
+  const sun = new THREE.DirectionalLight(0xffffff, 0.8 * Math.PI);
+  sun.position.set(0, Math.sin(Math.PI / 4), Math.cos(Math.PI / 4)).multiplyScalar(5);
+  camera.add(sun);
 
   /** 切换视口背景色（浅色 / 深色模式由 main.js 的 applyTheme 调） */
   function setBackground(hex) {
@@ -633,7 +617,7 @@ export function createViewer(canvas) {
   return {
     renderer,
     scene,
-    /** PMREM 环境贴图（HDR 加载完成后自动更新）：Batch 侧按金属度挂到材质上，见 bim-batch 的 tuneEnvMap */
+    /** PMREM 环境贴图（HDR 加载完成后自动更新）；已直接挂在 scene.environment 上，全材质生效 */
     get envMap() { return envTex; },
     camera,
     controls,

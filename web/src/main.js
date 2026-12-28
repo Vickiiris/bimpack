@@ -915,7 +915,6 @@ async function renderBytes(bytes, baseName, opts = {}) {
     },
     chunk: 200,
     nameOf,
-    envMap: viewer.envMap,
   });
 
   // 同一模型重渲染（压缩后用新几何替换）：先把旧根摘掉、旧 BatchedMesh 释放，
