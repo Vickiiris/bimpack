@@ -17,6 +17,10 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+
+/** 环境贴图（IBL）：项目自带的 HDR（等距柱状 .hdr），放在 web/public/hdr/ 下 */
+const HDR_FILE = 'ZL_wallhaven-black.hdr';
 
 // 视口背景：原来 0xeef0f4 几乎纯白，适应视图时模型只占画面一小块，整页看起来一片白；
 // 压到浅灰蓝后画面有层次，模型也更显色。
@@ -53,17 +57,46 @@ export function createViewer(canvas) {
   controls.minDistance = 0.01;
 
   // 环境贴图（IBL）：金属 / 光滑材质的颜色与反射都来自它。
-  // RoomEnvironment 是 three 自带的中性室内环境，离线生成、不依赖外部 HDRI 文件。
+  // 主用项目自带的 HDR（public/hdr/ZL_wallhaven-black.hdr，等距柱状 → PMREM）；
+  // 先用 three 自带 RoomEnvironment 兜底，HDR 异步加载完成后无缝替换，不阻塞首屏。
   const pmrem = new THREE.PMREMGenerator(renderer);
-  const envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
-  scene.environment = envRT.texture;
+  pmrem.compileEquirectangularShader();
+  let envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
   // 注意 three r170 的一个坑：只要场景里有 environment，**逐材质的 envMapIntensity
   // 就会被忽略**（WebGLRenderer 用 scene.environmentIntensity 覆盖它）。
   // 所以这里场景级强度给 0，改由 bim-batch 把这张贴图挂到真正需要它的材质上
   // （金属 / 透射玻璃），电介质完全不受影响 —— 灰墙不会被洗白。
-  scene.environment = envRT.texture;
+  scene.environment = envTex;
   scene.environmentIntensity = 0;
-  pmrem.dispose();
+
+  /** 换环境贴图：同步场景与已经挂上旧贴图的材质（金属 / 透射玻璃，见 bim-batch 的 tuneEnvMap） */
+  function applyEnvMap(next) {
+    const prev = envTex;
+    if (!next || next === prev) return;
+    envTex = next;
+    scene.environment = next;
+    scene.environmentIntensity = 0;
+    modelGroup.traverse((o) => {
+      const m = o.material;
+      if (!m || Array.isArray(m)) return;
+      if (m.envMap === prev) { m.envMap = next; m.needsUpdate = true; }  // 模型自带的 envMap 不动
+    });
+  }
+
+  new RGBELoader()
+    .setPath(`${import.meta.env.BASE_URL}hdr/`)
+    .load(
+      HDR_FILE,
+      (hdr) => {
+        hdr.mapping = THREE.EquirectangularReflectionMapping;
+        const rt = pmrem.fromEquirectangular(hdr);
+        hdr.dispose();
+        pmrem.dispose();
+        applyEnvMap(rt.texture);
+      },
+      undefined,
+      (err) => console.warn('[scene] HDR 环境贴图加载失败，继续使用内置 RoomEnvironment：', err),
+    );
 
   // 光照：环境贴图给基础亮度与环境反射，方向光只负责明暗关系。
   // 加了 IBL 之后方向光相应减弱 —— 两者的总能量要和原来只靠灯时接近，
@@ -595,8 +628,8 @@ export function createViewer(canvas) {
   return {
     renderer,
     scene,
-    /** PMREM 环境贴图：Batch 侧按金属度挂到材质上，见 bim-batch 的 tuneEnvMap */
-    envMap: envRT.texture,
+    /** PMREM 环境贴图（HDR 加载完成后自动更新）：Batch 侧按金属度挂到材质上，见 bim-batch 的 tuneEnvMap */
+    get envMap() { return envTex; },
     camera,
     controls,
     raycaster,
