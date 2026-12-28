@@ -367,6 +367,37 @@ export async function batchGLTFScene(scene, opts = {}) {
     rendered.computeBoundingSphere();
     group.add(rendered);
     instancedRendered.push(rendered);
+
+    // 每个实例一条构件记录：3D 点选（hit.instanceId）、高亮（InstancedMesh.setColorAt）、
+    // 层级树定位（object 仍指向 GLTFLoader 的原始 InstancedMesh 节点）都要用
+    if (geo.boundingBox === null) geo.computeBoundingBox();
+    const baseName = nameOf?.(inst) || inst.name || '实例化网格';
+    const props = (inst.userData && Object.keys(inst.userData).length)
+      ? inst.userData
+      : (inst.parent?.userData || {});
+    const m4 = new THREE.Matrix4();
+    const box = new THREE.Box3();
+    const instRecs = [];
+    for (let i = 0; i < rendered.count; i++) {
+      rendered.getMatrixAt(i, m4);
+      m4.premultiply(inst.matrixWorld);          // 组是单位变换，实例世界矩阵 = 节点世界矩阵 × 实例矩阵
+      if (geo.boundingBox) box.copy(geo.boundingBox).applyMatrix4(m4);
+      instRecs.push({
+        batch: rendered,
+        geometryId: 0,
+        instanceId: i,
+        localIndex: i,
+        instanced: true,
+        object: inst,
+        name: rendered.count > 1 ? `${baseName} #${i + 1}` : baseName,
+        box: geo.boundingBox ? box.clone() : null,
+        props,
+        highlighted: false,
+        visible: true,
+      });
+    }
+    rendered.userData.instRecs = instRecs;
+    objectToRecs.set(inst, instRecs);
   }
 
   // 原始几何已拷进 BatchedMesh 的大缓冲，GPU 侧可以释放；Object3D 保留给层级树用。
@@ -394,13 +425,21 @@ export async function batchGLTFScene(scene, opts = {}) {
       vertexCount: batches.reduce((a, b) => a + b.batch.geometry.attributes.position.count, 0),
       buildMs: Math.round(ms),
     },
-    /** 命中信息在 hit.batchId（= instanceId），不是 instancedMesh 的 instanceId 字段 */
+    /**
+     * 命中信息分两种：
+     *   - BatchedMesh：hit.batchId（= 批次内实例号）
+     *   - InstancedMesh（绿化树等）：hit.instanceId（= 该组第几棵树）
+     */
     pick(raycaster) {
       const hits = raycaster.intersectObject(group, true);
       for (const hit of hits) {
-        if (hit.batchId === undefined) continue;
-        const rec = hit.object.userData.byInstance.get(hit.batchId);
-        if (rec) return { ...hit, rec };
+        if (hit.batchId !== undefined) {
+          const rec = hit.object.userData.byInstance.get(hit.batchId);
+          if (rec) return { ...hit, rec };
+        } else if (hit.object.isInstancedMesh && hit.instanceId !== undefined) {
+          const rec = hit.object.userData.instRecs?.[hit.instanceId];
+          if (rec) return { ...hit, rec };
+        }
       }
       return null;
     },
@@ -410,12 +449,41 @@ export async function batchGLTFScene(scene, opts = {}) {
 export function setHighlight(rec, on) {
   if (!rec) return;
   rec.highlighted = on;
+  if (rec.instanced) {
+    // InstancedMesh：setColorAt 首次调用会创建 instanceColor（未设置的实例默认白色），
+    // 材质要重新编译才会乘上实例色（USE_INSTANCING_COLOR）
+    const mesh = rec.batch;
+    const first = !mesh.instanceColor;
+    mesh.setColorAt(rec.instanceId, on ? HILIGHT : WHITE);
+    if (first && mesh.material) mesh.material.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    return;
+  }
   // three r170 的 BatchedMesh 把实例色存在私有 _colorsTexture 里，setColorAt 内部
   // 已经做了 needsUpdate，不要再去碰 instanceColor（那个属性不存在，会抛异常）
   rec.batch.setColorAt(rec.instanceId, on ? HILIGHT : WHITE);
 }
 
 export function setVisible(rec, visible) {
+  if (rec.instanced) {
+    // InstancedMesh 没有 setVisibleAt：隐藏时把该实例矩阵缩成 0，恢复时写回原矩阵
+    const mesh = rec.batch;
+    const m = new THREE.Matrix4();
+    mesh.getMatrixAt(rec.instanceId, m);
+    if (!visible) {
+      if (!rec._visMatrix) rec._visMatrix = m.clone();
+      m.scale(new THREE.Vector3(0, 0, 0));
+    } else if (rec._visMatrix) {
+      m.copy(rec._visMatrix);
+      rec._visMatrix = null;
+    } else {
+      return;
+    }
+    mesh.setMatrixAt(rec.instanceId, m);
+    mesh.instanceMatrix.needsUpdate = true;
+    rec.visible = visible;
+    return;
+  }
   rec.batch.setVisibleAt(rec.instanceId, visible);
 }
 
